@@ -1,5 +1,7 @@
 # DefenderKiller: A Tamper Protection Bypass PoC
 
+> **Note:** The restore / cleanup routine documented below (section 6) is currently **untested**. Validate it in a lab before relying on it to revert changes on a live host.
+
 ### This PoC is currently working on all versions of Windows, please note that the canary build of windows 11 has moved the driver files from the "wd" subfolder to the main "drivers" folder. This does not affect the bypass, and a check has been added to locate the drivers.
 
 ## Overview
@@ -93,6 +95,57 @@ To manage the multi-stage process:
 
 - **Execution Logic:**  
   The script initially performs the driver swap and disables UAC, then sets up the reboot environment. On reboot, it detects the flag file, applies the registry modifications to disable tamper protection and AV/MDE, removes the flag file, and confirms that UAC is disabled system-wide.
+
+### 6. Restore and Cleanup (Reverting the Changes)
+
+The original script applies its changes one way and does not revert them. A separate restore routine undoes all four modifications and removes the artifacts left behind. It reuses the same AdvancedRun elevation path for the writes that require high privileges (driver rename and Tamper Protection).
+
+- **Swap Drivers Back:**  
+  The swap is its own inverse. The same triple rename applied in section 3 restores the original driver names. This only takes effect after a reboot, because the swapped `.sys` files are still loaded in the kernel until then.
+
+- **Restore Tamper Protection:**  
+  Re-enables Tamper Protection. If a backup of the Features key (`bak_features.reg`) was exported before the killer run, it is reimported to restore the exact original `TamperProtection` and `TamperProtectionSource` values. Without a backup, `TamperProtection` is set hard to `5` and `TamperProtectionSource` to `2` (local), which may differ from the original value under MDE/Intune management.
+  - *Key Command (no backup case):*
+    ~~~powershell
+    Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features' -Name 'TamperProtection' -Value 5 -Force
+    ~~~
+
+- **Remove Realtime Protection Policy:**  
+  Deletes the `DisableRealtimeMonitoring` value under the policies branch. If the policy path was created by the killer script and is now empty, the key itself is removed.
+  - *Key Command:*
+    ~~~powershell
+    Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' -Name 'DisableRealtimeMonitoring' -Force
+    ~~~
+
+- **Restore UAC:**  
+  Sets `EnableLUA` back to `1`. Takes effect again after reboot.
+  - *Key Command:*
+    ~~~powershell
+    Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA' -Value 1 -Force
+    ~~~
+
+- **Remove Artifacts:**  
+  Deletes the `DefenderKiller` RunOnce value, the `DriverSwapCompleted.txt` flag file, and the `C:\ProgramData\AdvancedRun` directory.
+
+- **Verification:**  
+  After the reboot, confirm the restored state:
+  - `RealTimeProtectionEnabled` and `IsTamperProtected` should both be `True`.
+  - `TamperProtection` should read `0x5`.
+  - `EnableLUA` should read `1`.
+  - *Key Command:*
+    ~~~powershell
+    Get-MpComputerStatus | Select RealTimeProtectionEnabled, IsTamperProtected, AMRunningMode
+    ~~~
+
+- **Backup Before the Killer Run:**  
+  For an exact restore, export the relevant keys before running the killer script:
+  - *Key Commands:*
+    ~~~powershell
+    reg export "HKLM\SOFTWARE\Microsoft\Windows Defender\Features" C:\ProgramData\bak_features.reg /y
+    reg export "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" C:\ProgramData\bak_policies.reg /y
+    ~~~
+
+Note that this restore path requires two reboots in total across the full cycle: one after the initial swap (triggered by the killer script) and one after the restore, so that the swapped-back drivers load normally and Defender comes up clean.
 
 ## Methodology and Acknowledgments
 
