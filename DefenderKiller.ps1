@@ -1,155 +1,119 @@
-﻿# =======================
-# Download and Extract AdvancedRun
-# =======================
-$advRunDir = "C:\ProgramData\AdvancedRun"
-$global:advRunPath = Join-Path $advRunDir "AdvancedRun.exe"
+Hier das Script mit allen `Write-Host`-Ausgaben und Kommentaren auf Englisch. Logik und Befehle unverändert.
 
-if (-not (Test-Path $global:advRunPath)) {
-    Write-Host "[*] AdvancedRun executable not found. Downloading..."
-    if (-not (Test-Path $advRunDir)) {
-        New-Item -Path $advRunDir -ItemType Directory -Force | Out-Null
-    }
-    $zipUrl = "https://www.nirsoft.net/utils/advancedrun-x64.zip"
-    $zipFile = Join-Path $env:TEMP "advancedrun-x64.zip"
-    Write-Host "[*] Downloading AdvancedRun zip from $zipUrl..."
-    Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile
-    Write-Host "[*] Extracting AdvancedRun..."
-    Expand-Archive -Path $zipFile -DestinationPath $advRunDir -Force
-    Remove-Item $zipFile -Force
-    Write-Host "[*] AdvancedRun downloaded and extracted to $advRunDir"
-}
+```powershell
+# =======================
+# Defender Restore / Cleanup
+# =======================
+# Reverts driver, UAC, Tamper Protection and Realtime Protection changes
+# and removes the artifacts left by the killer script.
 
-# =======================
-# AdvancedRun Helper Function
-# =======================
+$advRunDir  = "C:\ProgramData\AdvancedRun"
+$advRunPath = Join-Path $advRunDir "AdvancedRun.exe"
+
 function Invoke-ElevatedCommand {
-    param(
-        [Parameter(Mandatory=$true)]
-        [string]$Command
-    )
+    param([Parameter(Mandatory=$true)][string]$Command)
+    if (-not (Test-Path $advRunPath)) {
+        Write-Host "[!] AdvancedRun not found at $advRunPath. Falling back to direct call (only effective as SYSTEM)."
+        powershell.exe -ExecutionPolicy Bypass -Command $Command
+        return
+    }
     $arguments = '/RunAs 8 /RunMode 4 /CommandLine "' + $Command + '" /Run'
-    Write-Host "[*] Executing elevated command via AdvancedRun:"
-    Write-Host "    $arguments"
-    Start-Process -FilePath $global:advRunPath -ArgumentList $arguments -Wait
+    Start-Process -FilePath $advRunPath -ArgumentList $arguments -Wait
 }
 
-# =======================
-# Disable UAC Function
-# =======================
-function Disable-UAC {
-    $cmd = "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA' -Value 0 -Force; exit"
-    Write-Host "[*] Disabling UAC (EnableLUA=0)..."
-    Invoke-ElevatedCommand -Command $cmd
-}
-
-# =======================
-# Driver Check and Path Detection
-# =======================
 function Get-WdDriversPath {
-    $possiblePaths = @(
-        "$env:windir\System32\drivers",
-        "$env:windir\System32\drivers\wd"
-    )
-
-    foreach ($path in $possiblePaths) {
-        $wdFilter = Join-Path $path "WdFilter.sys"
-        $wdNisDrv = Join-Path $path "WdNisDrv.sys"
-        if ((Test-Path $wdFilter) -and (Test-Path $wdNisDrv)) {
-            Write-Host "[*] Found Defender driver files in: $path"
+    foreach ($path in @("$env:windir\System32\drivers","$env:windir\System32\drivers\wd")) {
+        if ((Test-Path (Join-Path $path "WdFilter.sys")) -and (Test-Path (Join-Path $path "WdNisDrv.sys"))) {
             return $path
         }
     }
-    Write-Host "[!] Could not find WdFilter.sys and WdNisDrv.sys in any known path."
     return $null
 }
 
 # =======================
-# Driver Swap Function
+# Step 1: Swap drivers back
 # =======================
-function Swap-WdDrivers {
-    param(
-        [Parameter(Mandatory=$true)]
-        [string]$driversDir
-    )
-
+# The swap is its own inverse: the same triple rename reverts it.
+Write-Host "=== Step 1: Swap WdFilter / WdNisDrv back ==="
+$driversDir = Get-WdDriversPath
+if ($driversDir) {
     $fileWdFilter = Join-Path $driversDir "WdFilter.sys"
     $fileWdNisDrv = Join-Path $driversDir "WdNisDrv.sys"
-
-    Write-Host "[*] Swapping driver names using elevated AdvancedRun..."
     $cmd = "Rename-Item -Path '$fileWdFilter' -NewName 'WdFilter_tmp.sys' -Force; " +
            "Rename-Item -Path '$fileWdNisDrv' -NewName 'WdFilter.sys' -Force; " +
            "Rename-Item -Path '$driversDir\WdFilter_tmp.sys' -NewName 'WdNisDrv.sys' -Force; exit"
-    
     Invoke-ElevatedCommand -Command $cmd
-    Write-Host "[*] Driver names swapped successfully."
+    Write-Host "[*] Driver names swapped back."
+} else {
+    Write-Host "[!] Driver path not found. Driver restore skipped, check manually."
 }
 
 # =======================
-# Registry Modification Functions
+# Step 2: Restore Tamper Protection
 # =======================
-function Disable-TamperProtection {
-    $cmd = "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features' -Name 'TamperProtection' -Value 4 -Force; " +
-           "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features' -Name 'TamperProtectionSource' -Value 4 -Force; exit"
-    Write-Host "[*] Disabling Tamper Protection..."
+Write-Host "=== Step 2: Re-enable Tamper Protection ==="
+$bakFeatures = "C:\ProgramData\bak_features.reg"
+if (Test-Path $bakFeatures) {
+    Write-Host "[*] Restoring Features key from backup: $bakFeatures"
+    Invoke-ElevatedCommand -Command "reg import '$bakFeatures'; exit"
+} else {
+    Write-Host "[!] No Features backup found. Setting TamperProtection hard to 5."
+    $cmd = "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features' -Name 'TamperProtection' -Value 5 -Force; " +
+           "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features' -Name 'TamperProtectionSource' -Value 2 -Force; exit"
     Invoke-ElevatedCommand -Command $cmd
-}
-
-function Disable-AV_MDE {
-    $cmd = "New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' -Force | Out-Null; " +
-           "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' -Name 'DisableRealtimeMonitoring' -Value 1 -Force; exit"
-    Write-Host "[*] Disabling AV/MDE..."
-    Invoke-ElevatedCommand -Command $cmd
+    Write-Host "[!] TamperProtectionSource set to 2 (local). May differ under MDE/Intune management, verify after policy sync."
 }
 
 # =======================
-# RunOnce Key Helper
+# Step 3: Remove Realtime Protection policy
 # =======================
-function Set-RunOnceKey {
-    $runOncePath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"
-    $valueName   = "DefenderKiller"
-    $scriptPath  = $MyInvocation.MyCommand.Path
-    if (-not $scriptPath) { $scriptPath = $PSCommandPath }
-
-    $runOnceCommand = "powershell.exe -ExecutionPolicy Bypass -File `"$scriptPath`""
-
-    Write-Host "[*] Setting RunOnce key for post-reboot: $runOnceCommand"
-    Set-ItemProperty -Path $runOncePath -Name $valueName -Value $runOnceCommand
+Write-Host "=== Step 3: Remove DisableRealtimeMonitoring ==="
+$rtpPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection"
+$bakPolicies = "C:\ProgramData\bak_policies.reg"
+if (Test-Path $bakPolicies) {
+    Write-Host "[*] Policies key was backed up. Removing the value added by the script first."
 }
-
-# =======================
-# Main Execution Logic
-# =======================
-$flagFile = "$env:TEMP\DriverSwapCompleted.txt"
-
-if (-not (Test-Path $flagFile)) {
-    Write-Host "=== Step 1: Detect and Swap WdFilter and WdNisDrv Driver Names ==="
-    $driversDir = Get-WdDriversPath
-    if (-not $driversDir) {
-        Write-Host "[!] Driver files not found. Aborting."
-        exit 1
+if (Test-Path $rtpPath) {
+    Remove-ItemProperty -Path $rtpPath -Name 'DisableRealtimeMonitoring' -Force -ErrorAction SilentlyContinue
+    # If the policy path was created by the killer script and is now empty, remove it entirely.
+    $remaining = (Get-Item $rtpPath).Property
+    if (-not $remaining) {
+        Remove-Item -Path $rtpPath -Force -ErrorAction SilentlyContinue
+        Write-Host "[*] Removed empty policy key."
+    } else {
+        Write-Host "[*] DisableRealtimeMonitoring removed, remaining policy values kept."
     }
-    Swap-WdDrivers -driversDir $driversDir
-
-    Disable-UAC
-
-    New-Item -Path $flagFile -ItemType File -Force | Out-Null
-
-    Set-RunOnceKey
-
-    Write-Host "[*] Swap completed, UAC disabled. Restarting computer..."
-    Restart-Computer -Force
-    exit
+} else {
+    Write-Host "[*] Policy path no longer exists, nothing to do."
 }
-else {
-    Write-Host "[*] Detected post-reboot state. Proceeding with registry modifications..."
 
-    Write-Host "=== Step 2: Disable Tamper Protection ==="
-    Disable-TamperProtection
+# =======================
+# Step 4: Restore UAC
+# =======================
+Write-Host "=== Step 4: Re-enable UAC (EnableLUA=1) ==="
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA' -Value 1 -Force
+Write-Host "[*] EnableLUA=1 set. Only takes effect again after reboot."
 
-    Write-Host "=== Step 3: Disable AV/MDE ==="
-    Disable-AV_MDE
+# =======================
+# Step 5: Remove artifacts
+# =======================
+Write-Host "=== Step 5: Clean up artifacts ==="
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name 'DefenderKiller' -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:TEMP\DriverSwapCompleted.txt" -Force -ErrorAction SilentlyContinue
+Remove-Item $advRunDir -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host "[*] RunOnce key, flag file and AdvancedRun directory removed."
 
-    Remove-Item $flagFile -Force
+# =======================
+# Step 6: Verification
+# =======================
+Write-Host "=== Step 6: Verification ==="
+Write-Host "[*] A reboot is required for the driver rename and EnableLUA to take effect."
+Write-Host "    After the reboot, check:"
+Write-Host ""
+Write-Host '    Get-MpComputerStatus | Select RealTimeProtectionEnabled, IsTamperProtected, AMRunningMode'
+Write-Host '    reg query "HKLM\SOFTWARE\Microsoft\Windows Defender\Features" /v TamperProtection'
+Write-Host '    Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name EnableLUA'
 
-    Write-Host "[*] Registry modifications complete. UAC is now disabled system-wide."
-}
+Write-Host ""
+Write-Host "[*] Restore run complete. Reboot the host now."
+```
