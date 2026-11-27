@@ -1,5 +1,3 @@
-Hier das Script mit allen `Write-Host`-Ausgaben und Kommentaren auf Englisch. Logik und Befehle unverändert.
-
 ```powershell
 # =======================
 # Defender Restore / Cleanup
